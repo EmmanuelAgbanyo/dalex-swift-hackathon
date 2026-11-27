@@ -1,0 +1,220 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isNonAnonymous() {
+      return isSignedIn()
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function userRole() {
+      return isNonAnonymous() && request.auth.token.role is string
+        ? request.auth.token.role
+        : (isSignedIn() ? 'member' : 'public');
+    }
+
+    function isEditorOrAdmin() {
+      return isNonAnonymous() && (userRole() == 'editor' || userRole() == 'admin');
+    }
+
+    function isAdmin() {
+      return isNonAnonymous() && userRole() == 'admin';
+    }
+
+    function validCategory(cat) {
+      return cat in ['internship', 'scholarship', 'training', 'funding', 'programme'];
+    }
+
+    function validLevel(lvl) {
+      return lvl in ['SHS', 'tertiary', 'graduate', 'any'];
+    }
+
+    function validStatus(st) {
+      return st in ['draft', 'published', 'archived', 'rejected'];
+    }
+
+    function validOpportunityPayload(data) {
+      return data.keys().hasAll([
+          'title', 'organisation', 'category', 'description',
+          'eligibility', 'region', 'level', 'isFree', 'isRemote',
+          'deadline', 'officialUrl', 'sourceUrl', 'status', 'proof', 'scamRisk', 'createdAt'
+        ])
+        && data.title is string && data.title.size() > 2 && data.title.size() <= 200
+        && data.organisation is string && data.organisation.size() > 1 && data.organisation.size() <= 160
+        && validCategory(data.category)
+        && data.description is string && data.description.size() <= 5000
+        && data.eligibility is list
+        && data.region is string && data.region.size() <= 80
+        && validLevel(data.level)
+        && data.isFree is bool
+        && data.isRemote is bool
+        && data.officialUrl is string && data.officialUrl.matches('^https?://.*')
+        && data.sourceUrl is string
+        && validStatus(data.status)
+        && data.proof is map
+        && data.scamRisk is map;
+    }
+
+    // Opportunities:
+    // - Public can read published listings, plus rejected listings flagged as scam alerts
+    // - Editors/Admins can read all listings and create/update/delete
+    match /opportunities/{opportunityId} {
+      allow read: if resource.data.status == 'published'
+        || (resource.data.status == 'rejected' && resource.data.scamRisk.score >= 50)
+        || isEditorOrAdmin();
+
+      allow create: if isEditorOrAdmin() && validOpportunityPayload(request.resource.data);
+      allow update: if isEditorOrAdmin() && validOpportunityPayload(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // Questions (flat, pre-moderated):
+    // - Public can read approved questions
+    // - Author can read their own pending questions; editors/admins can read all
+    // - Signed-in members can create pending questions with no answer
+    // - Only editors/admins can approve or attach official answers
+    match /questions/{questionId} {
+      allow read: if resource.data.status == 'approved'
+        || (isSignedIn() && resource.data.authorId == request.auth.uid)
+        || isEditorOrAdmin();
+
+      allow create: if isSignedIn()
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.answer == null
+        && request.resource.data.text is string
+        && request.resource.data.text.size() >= 5
+        && request.resource.data.text.size() <= 600
+        && request.resource.data.opportunityId is string;
+
+      allow update, delete: if isEditorOrAdmin();
+    }
+
+    // Saved opportunities:
+    // - Users can read, create, and delete only their own saved items
+    match /savedOpportunities/{savedId} {
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.opportunityId is string
+        && request.resource.data.reminderSent == false
+        && request.resource.data.expiryNotified == false;
+
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow update: if false; // Updated by Cloud Functions only
+    }
+
+    // Scam reports:
+    // - Signed-in members can submit reports (status = 'pending')
+    // - Editors/Admins can read and update status
+    match /scamReports/{reportId} {
+      allow create: if isSignedIn()
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.opportunityId is string
+        && request.resource.data.reason is string
+        && request.resource.data.reason.size() >= 5
+        && request.resource.data.reason.size() <= 1000;
+
+      allow read, update: if isEditorOrAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Audit log:
+    // - Read-only for editors/admins; written exclusively by Cloud Functions Admin SDK
+    match /auditLog/{logId} {
+      allow read: if isEditorOrAdmin();
+      allow write: if false;
+    }
+
+    // User notifications (expiry alerts & reminders):
+    // - Owner can read and mark as read
+    match /notifications/{notificationId} {
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read is bool;
+      allow create, delete: if false;
+    }
+
+    // Open community conversations (guest anonymous auth + authenticated members):
+    match /conversations/{threadId} {
+      allow read: if resource.data.status == 'published' || isEditorOrAdmin();
+
+      allow create: if isSignedIn()
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.status == 'published'
+        && request.resource.data.title is string
+        && request.resource.data.title.size() >= 5
+        && request.resource.data.title.size() <= 160
+        && request.resource.data.body is string
+        && request.resource.data.body.size() >= 5
+        && request.resource.data.body.size() <= 2000
+        && request.resource.data.authorName is string
+        && request.resource.data.authorName.size() >= 2
+        && request.resource.data.authorName.size() <= 60
+        && request.resource.data.helpfulCount == 0
+        && request.resource.data.replyCount == 0;
+
+      allow update: if isEditorOrAdmin()
+        || (isSignedIn()
+          && resource.data.authorId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'body'])
+          && request.resource.data.title.size() >= 5
+          && request.resource.data.body.size() >= 5);
+
+      allow delete: if isEditorOrAdmin()
+        || (isSignedIn() && resource.data.authorId == request.auth.uid);
+    }
+
+    match /conversationPosts/{postId} {
+      allow read: if resource.data.status == 'published' || isEditorOrAdmin();
+
+      allow create: if isSignedIn()
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.status == 'published'
+        && request.resource.data.conversationId is string
+        && request.resource.data.content is string
+        && request.resource.data.content.size() >= 2
+        && request.resource.data.content.size() <= 1500
+        && request.resource.data.authorName is string
+        && request.resource.data.authorName.size() >= 2
+        && request.resource.data.authorName.size() <= 60
+        && request.resource.data.helpfulCount == 0;
+
+      allow update: if isEditorOrAdmin()
+        || (isSignedIn()
+          && resource.data.authorId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['content'])
+          && request.resource.data.content.size() >= 2);
+
+      allow delete: if isEditorOrAdmin()
+        || (isSignedIn() && resource.data.authorId == request.auth.uid);
+    }
+
+    match /contentReports/{reportId} {
+      allow create: if isSignedIn()
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.targetId is string
+        && request.resource.data.reason is string
+        && request.resource.data.reason.size() >= 5
+        && request.resource.data.reason.size() <= 800;
+
+      allow read, update: if isEditorOrAdmin();
+      allow delete: if isAdmin();
+    }
+  }
+}
